@@ -34,6 +34,7 @@ struct connect_pool* pool = NULL; //我们的连接池指针
 
 /*连接池初始化*/
 void connect_pool_init(){
+    printf("connect_pool_init start!\n");
     pool = mmap(NULL, sizeof(struct connect_pool), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 
     if (pool == MAP_FAILED) {
@@ -57,6 +58,7 @@ void connect_pool_init(){
     pthread_cond_init(&pool->not_full, &cond_attr);
     pthread_condattr_destroy(&cond_attr);
 
+    printf("connect_pool_init done!\n");
 
 }
 

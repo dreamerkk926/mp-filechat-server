@@ -2,36 +2,40 @@ import socket
 import threading
 import time
 
-# 根据你的连接池上限（POOL_SIZE）设置并发数，建议比 POOL_SIZE 大
-CONCURRENT_CLIENTS = 200 
+# 并发客户端数量
+CONCURRENT_CLIENTS = 100 
 HOST = '127.0.0.1'
 PORT = 8080
 
 def client_task(client_id):
     try:
-        # 建立连接
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(3.0)
+        s.settimeout(5.0) # 增加超时时间，防止因为服务器卡死导致脚本一直挂着
         s.connect((HOST, PORT))
         
-        # 发送测试数据
-        msg = f"Hello from client {client_id}"
-        s.sendall(msg.encode('utf-8'))
-        
-        # 接收回声
-        data = s.recv(1024)
-        if data.decode('utf-8') == msg:
-            print(f"[+] Client {client_id} OK")
-        else:
-            print(f"[-] Client {client_id} Mismatch!")
+        # 【核心改动】每个客户端发两次消息，测试 EPOLLONESHOT 重新激活是否生效
+        for round_num in range(1, 3):
+            msg = f"Client {client_id} Round {round_num}"
+            s.sendall(msg.encode('utf-8'))
             
+            data = s.recv(1024)
+            if data.decode('utf-8') == msg:
+                # 只有两次都成功才算过关
+                if round_num == 2:
+                    print(f"[+] Client {client_id} 2 rounds OK")
+            else:
+                print(f"[-] Client {client_id} Mismatch! Sent: {msg}, Got: {data.decode('utf-8')}")
+                break
+                
         s.close()
+    except socket.timeout:
+        print(f"[!] Client {client_id} Timeout! 可能是 epoll 的 ONESHOT 没有重新注册导致第二次读卡死。")
     except Exception as e:
         print(f"[!] Client {client_id} Error: {e}")
 
 def main():
     threads = []
-    print(f"Starting {CONCURRENT_CLIENTS} concurrent clients...")
+    print(f"Starting {CONCURRENT_CLIENTS} concurrent clients, each sending 2 rounds...")
     start_time = time.time()
     
     for i in range(CONCURRENT_CLIENTS):

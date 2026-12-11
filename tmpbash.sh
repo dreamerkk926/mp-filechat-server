@@ -1,1 +1,0 @@
-GIT_TRACE=1 GIT_TRACE_PACKET=1 GIT_SSH_COMMAND="ssh -vvv" git push origin feature/core-framework

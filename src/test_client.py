@@ -2,51 +2,74 @@ import socket
 import threading
 import time
 
-# 并发客户端数量
-CONCURRENT_CLIENTS = 100 
 HOST = '127.0.0.1'
 PORT = 8080
 
-def client_task(client_id):
+def receive_messages(sock, name):
+    """持续接收服务器广播的消息"""
+    while True:
+        try:
+            data = sock.recv(1024)
+            if not data:
+                print(f"[{name}] 连接已断开")
+                break
+            print(f"[{name} 收到消息]: {data.decode('utf-8').strip()}")
+        except Exception as e:
+            break
+
+def client_task(name, messages):
+    """客户端任务：连接 -> 改名 -> 发消息"""
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(5.0) # 增加超时时间，防止因为服务器卡死导致脚本一直挂着
         s.connect((HOST, PORT))
         
-        # 【核心改动】每个客户端发两次消息，测试 EPOLLONESHOT 重新激活是否生效
-        for round_num in range(1, 3):
-            msg = f"Client {client_id} Round {round_num}"
-            s.sendall(msg.encode('utf-8'))
-            
-            data = s.recv(1024)
-            if data.decode('utf-8') == msg:
-                # 只有两次都成功才算过关
-                if round_num == 2:
-                    print(f"[+] Client {client_id} 2 rounds OK")
-            else:
-                print(f"[-] Client {client_id} Mismatch! Sent: {msg}, Got: {data.decode('utf-8')}")
-                break
-                
+        # 启动接收线程
+        recv_thread = threading.Thread(target=receive_messages, args=(s, name))
+        recv_thread.daemon = True
+        recv_thread.start()
+
+        time.sleep(0.5) # 等待连接建立
+
+        # 1. 发送改名指令 (注意：必须带上 \n)
+        nick_cmd = f'{{"name":"{name}"}}\n'
+        s.sendall(nick_cmd.encode('utf-8'))
+        time.sleep(0.5) # 等待改名广播
+
+        # 2. 发送聊天消息
+        for msg in messages:
+            send_msg = f'{{"msg":"{msg}"}}\n'
+            s.sendall(send_msg.encode('utf-8'))
+            time.sleep(1) # 模拟打字间隔
+
+        time.sleep(2) # 停留一会看别人发的消息
         s.close()
-    except socket.timeout:
-        print(f"[!] Client {client_id} Timeout! 可能是 epoll 的 ONESHOT 没有重新注册导致第二次读卡死。")
     except Exception as e:
-        print(f"[!] Client {client_id} Error: {e}")
+        print(f"[{name}] Error: {e}")
 
 def main():
-    threads = []
-    print(f"Starting {CONCURRENT_CLIENTS} concurrent clients, each sending 2 rounds...")
-    start_time = time.time()
+    print("=== 开始聊天室功能测试 ===")
     
-    for i in range(CONCURRENT_CLIENTS):
-        t = threading.Thread(target=client_task, args=(i,))
-        threads.append(t)
-        t.start()
-        
-    for t in threads:
-        t.join()
-        
-    print(f"Test finished in {time.time() - start_time:.2f} seconds.")
+    # 定义三个用户的发言剧本
+    alice_msgs = ["大家好，我是Alice", "今天天气不错啊"]
+    bob_msgs = ["Hello Alice", "确实天气很好"]
+    charlie_msgs = ["你们在聊啥呢？", "带我一个"]
+
+    # 创建线程并发连接
+    t1 = threading.Thread(target=client_task, args=("Alice", alice_msgs))
+    t2 = threading.Thread(target=client_task, args=("Bob", bob_msgs))
+    t3 = threading.Thread(target=client_task, args=("Charlie", charlie_msgs))
+
+    t1.start()
+    time.sleep(0.5)
+    t2.start()
+    time.sleep(0.5)
+    t3.start()
+
+    t1.join()
+    t2.join()
+    t3.join()
+
+    print("=== 测试结束 ===")
 
 if __name__ == "__main__":
     main()

@@ -1,7 +1,7 @@
-#include "listen_socket.h"
-#include "create_thread_group.h"
-#include "connect_pool.h"
-#include <sys/epoll.h>
+#include "listen_socket.h" //套接字创建模块
+#include "create_thread_group.h" //创建线程组模块
+#include "connect_pool.h" //连接池模块
+#include <sys/epoll.h> //添加epoll
 #include <errno.h> // 需要 errno
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <stdint.h> // 为了使用 uint32_t
 #include <fcntl.h> 
+#include "chatroom.h" //聊天室模块
 #define THREAD_NUM 8
 #define BUFFER_SIZE 1024
 
@@ -42,32 +43,103 @@ void register_epoll_event(int epfd, int fd, uint32_t events) {
 }
 
 
-/* 线程函数处理业务（Echo测试）*/
 void *worker_thread(void *arg) {
     while (1) {
-        int c_fd = pop_node(); // 阻塞获取任务
+        // 1. 从连接池拿任务（没任务就阻塞睡眠）
+        int c_fd = pop_node();
         
         char buf[BUFFER_SIZE];
         memset(buf, 0, sizeof(buf));
         
+        // 2. 读取数据
         int n = read(c_fd, buf, sizeof(buf) - 1);
+        
         if (n > 0) {
-            // 简单 Echo：读到什么写什么
-            write(c_fd, buf, n);
-            register_epoll_event(epfd, c_fd, EPOLLIN | EPOLLONESHOT); 
-
-        } else {
-            // n == 0 (正常断开) 或 n < 0 (异常)
-            if (n < 0) perror("read error");
-            printf("Client disconnected: fd=%d\n", c_fd);
+            // ================= 读取成功，处理业务 =================
+            buf[n] = '\0';
             
-            // 从 epoll 移除
+            // 【核心】按 '\n' 分割消息处理 TCP 黏包
+            // 必须用 strtok_r，因为 strtok 是非线程安全的，多线程下用会导致数据错乱！
+            char *saveptr = NULL;
+            char *line = strtok_r(buf, "\n", &saveptr);
+            
+            while (line != NULL) {
+                // 跳过空行（客户端可能多敲了回车）
+                if (strlen(line) > 0) {
+                    handle_command(c_fd, line); // 调用你的 chatroom.c 里的业务函数
+                }
+                line = strtok_r(NULL, "\n", &saveptr);
+            }
+            
+            // 处理完毕，重新把 fd 注册进 epoll，等待下一次数据（配合 EPOLLONESHOT）
+            register_epoll_event(epfd, c_fd, EPOLLIN | EPOLLONESHOT);
+            
+        } else if (n == 0) {
+            // ================= 客户端正常断开 (n == 0) =================
+            printf("[Worker] Client fd %d disconnected normally.\n", c_fd);
+            
+            int slot = c_fd % USER_CNT;
+            char offline_msg[MAX_NAME_LEN + 64];
+            int need_broadcast = 0;
+            
+            pthread_mutex_lock(&users_mutex);
+            if (users[slot].fd == c_fd) {
+                // 清理槽位
+                users[slot].is_online = 0;
+                users[slot].fd = -1;
+                snprintf(offline_msg, sizeof(offline_msg), "%s 下线了", users[slot].name);
+                need_broadcast = 1;
+            }
+            pthread_mutex_unlock(&users_mutex); // 【极度关键】必须先解锁，再广播！
+            
+            // 广播下线通知（broadcast 内部也会加锁，所以上面必须先 unlock，否则死锁）
+            if (need_broadcast) {
+                broadcast(c_fd, "系统", offline_msg);
+            }
+            
+            // 彻底清理 epoll 和 fd
             epoll_ctl(epfd, EPOLL_CTL_DEL, c_fd, NULL);
             close(c_fd);
+            
+        } else {
+            // ================= 读取错误 (n < 0) =================
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                // 非阻塞模式下，如果没数据了会返回这个。
+                // 重新注册 epoll，等下一次通知
+                register_epoll_event(epfd, c_fd, EPOLLIN | EPOLLONESHOT);
+            } else if (errno == EINTR) {
+                // 被系统信号打断，重新注册等下次
+                register_epoll_event(epfd, c_fd, EPOLLIN | EPOLLONESHOT);
+            } else {
+                // 真正的读取错误（比如客户端拔网线、连接被重置）
+                perror("[Worker] read error");
+                
+                int slot = c_fd % USER_CNT;
+                char offline_msg[MAX_NAME_LEN + 64];
+                int need_broadcast = 0;
+                
+                pthread_mutex_lock(&users_mutex);
+                if (users[slot].fd == c_fd) {
+                    users[slot].is_online = 0;
+                    users[slot].fd = -1;
+                    snprintf(offline_msg, sizeof(offline_msg), "%s 异常断线了", users[slot].name);
+                    need_broadcast = 1;
+                }
+                pthread_mutex_unlock(&users_mutex);
+                
+                if (need_broadcast) {
+                    broadcast(c_fd, "系统", offline_msg);
+                }
+                
+                epoll_ctl(epfd, EPOLL_CTL_DEL, c_fd, NULL);
+                close(c_fd);
+            }
         }
     }
     return NULL;
 }
+
+
 
 int main() {
     int lfd = create_default_socket(8080);
@@ -77,7 +149,7 @@ int main() {
     fcntl(lfd, F_SETFL, flags | O_NONBLOCK);
     
     connect_pool_init();
-    
+    init_users();
     epfd = epoll_create(1);
     if (epfd < 0) { perror("epoll_create"); return -1; }
 
